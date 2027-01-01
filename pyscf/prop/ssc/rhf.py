@@ -448,9 +448,11 @@ class SpinSpinCoupling(lib.StreamObject):
         cput0 = (logger.process_clock(), logger.perf_counter())
         self.check_sanity()
         self.dump_flags()
-        if mo1 is None:
-            self.pso_cphf_converged = None
-            self.pso_cphf_residual = None
+        # Always clear PSO status: either solve_mo1 below sets it afresh, or
+        # caller-supplied mo1 was not verified here and the status from any
+        # earlier solve does not describe it.
+        self.pso_cphf_converged = None
+        self.pso_cphf_residual = None
         self.fc_cphf_converged = None
         self.fc_cphf_residual = None
         mol = self.mol

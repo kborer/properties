@@ -170,7 +170,14 @@ def _xc_kernel3_contraction(mf, dm1a, dm1b):
         nvar = 5
     else:
         raise NotImplementedError(f'hyper_polarizability for functional {mf.xc}')
-    if (hasattr(ni, 'libxc') and hasattr(ni.libxc, 'max_deriv_order') and
+    # Custom integrators (e.g. mf.define_xc_) override eval_xc, so mf.xc no
+    # longer names the functional actually evaluated; skip the check for them.
+    eval_xc = getattr(ni, 'eval_xc', None)
+    overrides_eval_xc = ('eval_xc' in getattr(ni, '__dict__', {}) or
+                         getattr(eval_xc, '__func__', None) is not
+                         dft.numint.NumInt.eval_xc)
+    if (not overrides_eval_xc and hasattr(ni, 'libxc') and
+            hasattr(ni.libxc, 'max_deriv_order') and
             ni.libxc.max_deriv_order(mf.xc) < 3):
         raise NotImplementedError(
             f'hyper_polarizability requires third-order XC derivatives, which '
@@ -180,17 +187,20 @@ def _xc_kernel3_contraction(mf, dm1a, dm1b):
     mo_coeff = mf.mo_coeff
     mo_occ = mf.mo_occ
     nao = mo_coeff[0].shape[0]
-    grids = getattr(mf, 'second_grids', None) or mf.grids
+    grids = getattr(mf, 'second_grids', None)
+    if grids is None:
+        grids = mf.grids
     if grids.coords is None:
         grids.build(with_non0tab=True)
     ngrids = grids.coords.shape[0]
 
     # Memory per grid point (in doubles): kxc of shape
     # (2,nvar,2,nvar,2,nvar,blksize) (doubled for libxc intermediates), AO
-    # values, and the density / contraction intermediates.
+    # values plus the AO-sized scratch arrays (c0, c1, ...) created in
+    # eval_rho and eval_rho2, and the density / contraction intermediates.
     comp = (ao_deriv+1)*(ao_deriv+2)*(ao_deriv+3)//6
     BLKSIZE = dft.numint.BLKSIZE
-    unit = 2*(2*nvar)**3 + (comp+1)*nao + 12*nvar**2 + 32*nvar
+    unit = 2*(2*nvar)**3 + 3*(comp+1)*nao + 12*nvar**2 + 32*nvar
     mem_avail = max(mf.max_memory - lib.current_memory()[0], 0)
     blksize = int(mem_avail*1e6 / (unit*8) / BLKSIZE) * BLKSIZE
     blksize = max(BLKSIZE, min(blksize, (ngrids//BLKSIZE+1)*BLKSIZE))
@@ -206,8 +216,10 @@ def _xc_kernel3_contraction(mf, dm1a, dm1b):
         if xctype == 'LDA':
             rho1 = rho1[:,:,numpy.newaxis]
         # rho1: (spin, field, var, grid); kxc: (spin, var) x 3 + (grid,)
-        wv = lib.einsum('auxg,axbyczg,g->ubyczg', rho1, kxc, weight)
-        wv = lib.einsum('ubyczg,bvyg->uvczg', wv, rho1)
+        # numpy.einsum for contractions that keep the grid axis in the
+        # output (cf. pyscf.dft.numint); lib.einsum may dispatch to tblis.
+        wv = numpy.einsum('auxg,axbyczg,g->ubyczg', rho1, kxc, weight)
+        wv = numpy.einsum('ubyczg,bvyg->uvczg', wv, rho1)
         e3 += lib.einsum('uvczg,cwzg->uvw', wv, rho1)
         del kxc, rho1, rho0, wv
     return e3

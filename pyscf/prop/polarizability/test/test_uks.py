@@ -123,6 +123,29 @@ class KnowValues(unittest.TestCase):
         with self.assertRaisesRegex(NotImplementedError, 'r2SCAN'):
             uhf._xc_kernel3_contraction(mf, dm1, dm1)
 
+    def test_hyper_polarizability_define_xc_overrides_mf_xc(self):
+        # define_xc_ replaces the functional actually evaluated, so the
+        # max_deriv_order(mf.xc) pre-check must not reject mf.xc='r2SCAN'
+        mol = gto.M(atom='O 0 0 0; H 0 -.757 .587; H 0 .757 .587',
+                    basis='sto-3g', verbose=0)
+
+        def run(xc, define_xc=None):
+            mf = dft.UKS(mol)
+            mf.xc = xc
+            if define_xc is not None:
+                mf.define_xc_(define_xc)
+            mf.grids.atom_grid = (50, 194)
+            mf.grids.prune = None
+            mf.conv_tol = 1e-12
+            mf.conv_tol_grad = 1e-9
+            mf.kernel()
+            self.assertTrue(mf.converged)
+            return uks.Polarizability(mf).hyper_polarizability()
+
+        ref = run('LDA,VWN')
+        beta = run('r2SCAN', define_xc='LDA,VWN')
+        self.assertAlmostEqual(abs(beta - ref).max(), 0, delta=1e-6)
+
 
 if __name__ == "__main__":
     print("Full Tests for UKS polarizability")

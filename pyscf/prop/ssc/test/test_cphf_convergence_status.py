@@ -121,20 +121,34 @@ class CPHFConvergenceStatus(unittest.TestCase):
         self.assertIsNone(ssc2.pso_cphf_residual)
         self.assertFalse(ssc2.converged)
 
-    def test_precomputed_mo1_preserves_pso_status_and_direct_disable_resets(self):
+    def test_precomputed_mo1_clears_pso_status_and_direct_disable_resets(self):
         ssc = rhf.SpinSpinCoupling(self.mf)
         ssc.verbose = 0
         ssc.conv_tol = 1e-4
         mo1, _ = ssc.solve_mo1()
         self.assertTrue(ssc.pso_cphf_converged)
         ssc.kernel(mo1=mo1)
-        self.assertTrue(ssc.pso_cphf_converged)
+        # Caller-supplied mo1 is not verified, so PSO status is cleared.
+        self.assertIsNone(ssc.pso_cphf_converged)
+        self.assertIsNone(ssc.pso_cphf_residual)
         self.assertTrue(ssc.fc_cphf_converged)
         self.assertTrue(ssc.converged)
 
         ssc.solve_mo1(with_cphf=False)
         self.assertIsNone(ssc.pso_cphf_converged)
         self.assertIsNone(ssc.pso_cphf_residual)
+
+    def test_zero_mo1_after_converged_solve_does_not_keep_stale_status(self):
+        ssc = rhf.SpinSpinCoupling(self.mf)
+        ssc.verbose = 0
+        ssc.kernel()
+        self.assertTrue(ssc.pso_cphf_converged)
+        self.assertIsNotNone(ssc.pso_cphf_residual)
+        ssc.kernel(mo1=numpy.zeros_like(ssc.mo10))
+        self.assertIsNone(ssc.pso_cphf_converged)
+        self.assertIsNone(ssc.pso_cphf_residual)
+        self.assertTrue(ssc.fc_cphf_converged)
+        self.assertTrue(ssc.converged)
 
     def test_cphf_disabled_and_uhf_leave_status_none(self):
         ssc = rhf.SpinSpinCoupling(self.mf)
