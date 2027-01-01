@@ -43,8 +43,35 @@ from pyscf.data.gyro import get_nuc_g_factor
 NUMINT_GRIDS = 30
 
 
+def _check_solvent(mf):
+    solvent = getattr(mf, 'with_solvent', None)
+    if solvent:
+        from pyscf.solvent.pcm import PCM
+        if (not isinstance(mf, scf.hf.RHF) or isinstance(mf, scf.rohf.ROHF)
+                or type(solvent) is not PCM):
+            raise NotImplementedError('SSC with Solvent')
+    return solvent
+
+
+def _gen_magnetic_response(mf, **kwargs):
+    if _check_solvent(mf):
+        # The PSO density is imaginary and antisymmetric. The FC/SD alpha
+        # and beta densities cancel. Neither changes the PCM surface charge.
+        # Use the electronic kernel at the converged solvated orbitals.
+        mf = mf.undo_solvent()
+    return mf.gen_response(**kwargs)
+
+
 def make_dso(sscobj, mol, dm0, nuc_pair=None):
     '''orbital diamagnetic term'''
+    mf = sscobj._scf
+    if getattr(mf, 'with_x2c', None):
+        raise NotImplementedError('X2C for SSC')
+
+    if getattr(mf, 'with_qmmm', None):
+        raise NotImplementedError('SSC with QM/MM')
+
+    _check_solvent(mf)
     if nuc_pair is None: nuc_pair = sscobj.nuc_pair
     ssc_dia = []
     for ia, ja in nuc_pair:
@@ -53,15 +80,6 @@ def make_dso(sscobj, mol, dm0, nuc_pair=None):
         a11 = a11 - a11.trace() * numpy.eye(3)
         ssc_dia.append(a11)
 
-    mf = sscobj._scf
-    if getattr(mf, 'with_x2c', None):
-        raise NotImplementedError('X2C for SSC')
-
-    if getattr(mf, 'with_qmmm', None):
-        raise NotImplementedError('SSC with QM/MM')
-
-    if getattr(mf, 'with_solvent', None):
-        raise NotImplementedError('SSC with Solvent')
     return numpy.asarray(ssc_dia) * nist.ALPHA**4
 
 def dso_integral(mol, orig1, orig2):
@@ -100,7 +118,7 @@ def make_pso(sscobj, mol, mo1, mo_coeff, mo_occ, nuc_pair=None):
     atm2lst = sorted(set([j for i,j in nuc_pair]))
     atm1dic = dict([(ia,k) for k,ia in enumerate(atm1lst)])
     atm2dic = dict([(ia,k) for k,ia in enumerate(atm2lst)])
-    mo1 = mo1.reshape(len(atm1lst),3,nvir,nocc)
+    mo1 = mo1.reshape(len(atm2lst),3,nvir,nocc)
     h1 = make_h1_pso(mol, mo_coeff, mo_occ, atm1lst)
     h1 = numpy.asarray(h1).reshape(len(atm1lst),3,nvir,nocc)
     for i,j in nuc_pair:
@@ -145,6 +163,8 @@ def make_fc(sscobj, nuc_pair=None):
 def solve_mo1_fc(sscobj, h1):
     cput1 = (logger.process_clock(), logger.perf_counter())
     log = logger.Logger(sscobj.stdout, sscobj.verbose)
+    sscobj.fc_cphf_converged = None
+    sscobj.fc_cphf_residual = None
     mo_energy = sscobj._scf.mo_energy
     mo_coeff = sscobj._scf.mo_coeff
     mo_occ = sscobj._scf.mo_occ
@@ -160,7 +180,7 @@ def solve_mo1_fc(sscobj, h1):
     nvir = orbv.shape[1]
     nmo = nocc + nvir
 
-    vresp = sscobj._scf.gen_response(singlet=False, hermi=1)
+    vresp = _gen_magnetic_response(sscobj._scf, singlet=False, hermi=1)
     mo_v_o = numpy.asarray(numpy.hstack((orbv,orbo)), order='F')
     def vind(mo1):
         dm1 = _dm1_mo2ao(mo1.reshape(nset,nvir,nocc), orbv, orbo*2)  # *2 for double occupancy
@@ -170,8 +190,21 @@ def solve_mo1_fc(sscobj, h1):
         v1 *= eai
         return v1.ravel()
 
-    mo1 = lib.krylov(vind, mo1.ravel(), tol=sscobj.conv_tol,
-                     max_cycle=sscobj.max_cycle_cphf, verbose=log)
+    rhs = mo1.ravel()
+    try:
+        mo1 = lib.krylov(vind, rhs, tol=sscobj.conv_tol,
+                         max_cycle=sscobj.max_cycle_cphf,
+                         lindep=sscobj.fc_cphf_lindep, verbose=log)
+    except Exception:
+        sscobj.fc_cphf_converged = False
+        sscobj.fc_cphf_residual = None
+        raise
+    res = float(numpy.linalg.norm(vind(mo1) + mo1 - rhs))
+    sscobj.fc_cphf_residual = res
+    sscobj.fc_cphf_converged = bool(res <= sscobj.conv_tol)
+    if not sscobj.fc_cphf_converged:
+        log.warn('FC/FCSD CPHF did not converge: residual %.3e > conv_tol %.1e',
+                 res, sscobj.conv_tol)
     log.timer('solving FC CPHF eqn', *cput1)
     return mo1.reshape(nset,nvir,nocc)
 
@@ -273,6 +306,8 @@ def solve_mo1(sscobj, mo_energy=None, mo_coeff=None, mo_occ=None,
     if mo_coeff is None: mo_coeff = sscobj._scf.mo_coeff
     if mo_occ is None: mo_occ = sscobj._scf.mo_occ
     if with_cphf is None: with_cphf = sscobj.cphf
+    sscobj.pso_cphf_converged = None
+    sscobj.pso_cphf_residual = None
 
     mol = sscobj.mol
     if h1 is None:
@@ -284,9 +319,29 @@ def solve_mo1(sscobj, mo_energy=None, mo_coeff=None, mo_occ=None,
             vind = with_cphf
         else:
             vind = gen_vind(sscobj._scf, mo_coeff, mo_occ)
-        mo1, mo_e1 = cphf.solve(vind, mo_energy, mo_occ, h1, None,
-                                sscobj.max_cycle_cphf, sscobj.conv_tol,
-                                verbose=log)
+        try:
+            mo1, mo_e1 = cphf.solve(vind, mo_energy, mo_occ, h1, None,
+                                    max_cycle=sscobj.max_cycle_cphf,
+                                    tol=sscobj.conv_tol, verbose=log)
+        except Exception:
+            sscobj.pso_cphf_converged = False
+            sscobj.pso_cphf_residual = None
+            raise
+        e_ai = 1. / lib.direct_sum('a-i->ai', mo_energy[mo_occ==0], mo_energy[mo_occ>0])
+        nvir, nocc = e_ai.shape
+        mo1_vo = numpy.asarray(mo1).reshape(-1, nvir, nocc)
+        rhs_vo = (numpy.asarray(h1) * -e_ai).reshape(-1, nvir, nocc)
+        if mo1_vo.size:
+            v1_vo = numpy.asarray(vind(mo1_vo)).reshape(-1, nvir, nocc)
+            res_vo = (v1_vo * e_ai + mo1_vo - rhs_vo).reshape(-1, nvir * nocc)
+            res = float(numpy.max(numpy.linalg.norm(res_vo, axis=1)))
+        else:
+            res = 0.0
+        sscobj.pso_cphf_residual = res
+        sscobj.pso_cphf_converged = bool(res <= sscobj.conv_tol)
+        if not sscobj.pso_cphf_converged:
+            log.warn('PSO CPHF did not converge: residual %.3e > conv_tol %.1e',
+                     res, sscobj.conv_tol)
     else:
         e_ai = lib.direct_sum('i-a->ai', mo_energy[mo_occ>0], mo_energy[mo_occ==0])
         mo1 = h1 * (1 / e_ai)
@@ -296,7 +351,7 @@ def solve_mo1(sscobj, mo_energy=None, mo_coeff=None, mo_occ=None,
 
 def gen_vind(mf, mo_coeff, mo_occ):
     '''Induced potential associated with h1_PSO'''
-    vresp = mf.gen_response(singlet=True, hermi=2)
+    vresp = _gen_magnetic_response(mf, singlet=True, hermi=2)
     occidx = mo_occ > 0
     orbo = mo_coeff[:, occidx]
     orbv = mo_coeff[:,~occidx]
@@ -349,10 +404,27 @@ class SpinSpinCoupling(lib.StreamObject):
         self.cphf = True
         self.max_cycle_cphf = 20
         self.conv_tol = 1e-9
+        # Squared-norm cutoff for trial directions in the FC and FC+SD solver.
+        self.fc_cphf_lindep = lib.linalg_helper.DSOLVE_LINDEP
 
         self.mo10 = None
         self.mo_e10 = None
+        # Preconditioned CPHF residual norms and convergence flags (RHF/RKS):
+        # pso_cphf_residual is max_k ||r_k||_2 across perturbations;
+        # fc_cphf_residual is the flattened L2 norm across FC or FCSD sets.
+        self.pso_cphf_converged = None
+        self.pso_cphf_residual = None
+        self.fc_cphf_converged = None
+        self.fc_cphf_residual = None
         self._keys = set(self.__dict__.keys())
+
+    @property
+    def converged(self):
+        '''Overall CPHF convergence across executed PSO and FC/FCSD solves,
+        or None if no iterative CPHF solve has been run.'''
+        statuses = [s for s in (self.pso_cphf_converged, self.fc_cphf_converged)
+                    if s is not None]
+        return all(statuses) if statuses else None
 
     def dump_flags(self, verbose=None):
         log = logger.new_logger(self, verbose)
@@ -366,6 +438,8 @@ class SpinSpinCoupling(lib.StreamObject):
             log.info('Solving MO10 eq with CPHF.')
             log.info('CPHF conv_tol = %g', self.conv_tol)
             log.info('CPHF max_cycle_cphf = %d', self.max_cycle_cphf)
+            if self.with_fc or self.with_fcsd:
+                log.info('FC/SD Krylov lindep = %g', self.fc_cphf_lindep)
         if not self._scf.converged:
             log.warn('Ground state SCF is not converged')
         return self
@@ -374,6 +448,13 @@ class SpinSpinCoupling(lib.StreamObject):
         cput0 = (logger.process_clock(), logger.perf_counter())
         self.check_sanity()
         self.dump_flags()
+        # Always clear PSO status: either solve_mo1 below sets it afresh, or
+        # caller-supplied mo1 was not verified here and the status from any
+        # earlier solve does not describe it.
+        self.pso_cphf_converged = None
+        self.pso_cphf_residual = None
+        self.fc_cphf_converged = None
+        self.fc_cphf_residual = None
         mol = self.mol
 
         dm0 = self._scf.make_rdm1()
