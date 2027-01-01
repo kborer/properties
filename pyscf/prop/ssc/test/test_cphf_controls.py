@@ -29,7 +29,11 @@ class CPHFControls(unittest.TestCase):
                              chkfile=None, converged=True,
                              mo_energy=numpy.array([-1., 1.]),
                              mo_occ=numpy.array([2., 0.]), mo_coeff=numpy.eye(2),
-                             gen_response=mock.Mock())
+                             # Numeric zero response: solve_mo1_fc re-evaluates
+                             # vind after the (mocked) Krylov solve to record
+                             # the CPHF residual.
+                             gen_response=mock.Mock(
+                                 return_value=lambda dm1: numpy.zeros_like(dm1)))
         self.ssc = rhf.SpinSpinCoupling(mf)
         self.ssc.max_cycle_cphf = 37
         self.ssc.conv_tol = 2e-10
@@ -89,7 +93,9 @@ class CPHFControls(unittest.TestCase):
     def test_pso_controls(self):
         self.ssc.fc_cphf_lindep = 3e-16
         h1 = numpy.ones((3, 1, 1))
-        vind = mock.Mock()
+        # Numeric zero response: solve_mo1 re-evaluates vind after the (mocked)
+        # cphf.solve to record the CPHF residual.
+        vind = mock.Mock(side_effect=lambda mo1: numpy.zeros_like(mo1))
         with mock.patch.object(rhf.cphf, 'solve', autospec=True,
                                return_value=(h1, None)) as solve:
             self.ssc.solve_mo1(h1=h1, with_cphf=vind)
